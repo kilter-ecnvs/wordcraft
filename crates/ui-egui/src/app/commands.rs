@@ -5,8 +5,8 @@ use craft::quit::{CloseAnswer, CloseScope};
 
 use super::command_board::command_enabled;
 use super::{
-    MAX_RECENT, SaveInFlight, Value, WordApp, applied_font, chrome, crop, dialogs, file_dialogs, i18n, json, keeps_everything, languagetool, panes, paste_picture,
-    printing, push_recent_font, system_clipboard, table_pen, theme, zotero,
+    MAX_RECENT, SaveInFlight, Value, WordApp, applied_font, chrome, crop, dialogs, file_dialogs, i18n, json, keeps_everything, languagetool, panes,
+    paste_picture, printing, push_recent_font, system_clipboard, table_pen, theme, zotero,
 };
 use crate::colors;
 

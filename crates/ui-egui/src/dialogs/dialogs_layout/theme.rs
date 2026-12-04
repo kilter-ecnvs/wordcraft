@@ -147,4 +147,3 @@ impl WordForm for ThemeForm {
         }
     }
 }
-

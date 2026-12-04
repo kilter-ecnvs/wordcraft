@@ -8,7 +8,10 @@ use craft::ui::buttons::{Arrangement, Button};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
+use craft::ui::primitives::FacePaint;
+use craft::ui::style::DataColor;
 
 pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("Themes", crate::tl!("Themes"), IconId::new("themes").into()), |ui| {
@@ -19,11 +22,18 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             Some("design.theme"),
             |ui, _| {
                 // Built-in themes, then the user's own (Create New Theme…).
+                let current = app.session.doc.settings.theme_name.clone();
                 for t in wordcraft_engine::cmd::design::themes(&app.session) {
                     let label = if t.custom { t.name.clone() } else { crate::tl!(t.name.as_str()).to_string() };
-                    MenuItem::command(CommandRef::with_params("design.theme", json!({"name": t.name}))).label(label).show(ui);
+                    MenuItem::command(CommandRef::with_params("design.theme", json!({"name": t.name})))
+                        .label(label)
+                        .radio_mark(t.name.eq_ignore_ascii_case(&current))
+                        .sample(ThumbAspect::new(3, 1), accent_strip(&t))
+                        .show(ui);
                 }
-                MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "createTheme"}))).label(crate::tl!("Create New Theme…")).show(ui);
+                MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "createTheme"})))
+                    .label(crate::tl!("Create New Theme…"))
+                    .show(ui);
             },
         );
     });
@@ -37,11 +47,18 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 Some("design.themeColors"),
                 |ui, _| {
                     // Built-in themes, then the user's own (Create New Theme…).
+                    let current = app.session.doc.settings.theme_name.clone();
                     for t in wordcraft_engine::cmd::design::themes(&app.session) {
                         let label = if t.custom { t.name.clone() } else { crate::tl!(t.name.as_str()).to_string() };
-                        MenuItem::command(CommandRef::with_params("design.themeColors", json!({"name": t.name}))).label(label).show(ui);
+                        MenuItem::command(CommandRef::with_params("design.themeColors", json!({"name": t.name})))
+                            .label(label)
+                            .radio_mark(t.name.eq_ignore_ascii_case(&current))
+                            .sample(ThumbAspect::new(3, 1), accent_strip(&t))
+                            .show(ui);
                     }
-                    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "createTheme"}))).label(crate::tl!("Customize Colors…")).show(ui);
+                    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "createTheme"})))
+                        .label(crate::tl!("Customize Colors…"))
+                        .show(ui);
                 },
             );
             menu_button(
@@ -128,4 +145,14 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .arrangement(Arrangement::Stacked)
             .show(ui);
     });
+}
+
+/// A theme's six accent colours side by side: the sample beside its name in the Themes and Colors menus.
+fn accent_strip(t: &wordcraft_engine::cmd::design::Theme) -> FacePaint {
+    let accents = t.accents;
+    let key = accents.iter().fold(0u64, |k, c| (k << 8 ^ k >> 56) ^ (u64::from(c.0) << 16 | u64::from(c.1) << 8 | u64::from(c.2)));
+    FacePaint::new(key, move |cx, r| {
+        let cells = accents.iter().map(|c| DataColor::new(crate::theme::c32(*c))).collect();
+        crate::dialogs_smart_art::paint_strip(cx, r, cells);
+    })
 }

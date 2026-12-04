@@ -1082,13 +1082,18 @@ fn language_tool(app: &mut WordApp, ui: &mut Ui) {
     };
     lt_row(ui, "lt_row_4", |ui| {
         let l = ui.label(tl!("Language:"));
-        egui::ComboBox::from_id_salt("languagetool_language").selected_text(label(&current)).width(260.0).show_ui(ui, |ui| {
-            for code in ["auto", "document"] {
-                if ui.selectable_label(current == code, label(code)).clicked() {
-                    let _ = app.run("ui.languageTool", json!({"language": code}));
+        egui::ComboBox::from_id_salt("languagetool_language")
+            .selected_text(label(&current))
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for code in ["auto", "document"] {
+                    if ui.selectable_label(current == code, label(code)).clicked() {
+                        let _ = app.run("ui.languageTool", json!({"language": code}));
+                    }
                 }
-            }
-        }).response.labelled_by(l.id);
+            })
+            .response
+            .labelled_by(l.id);
     });
     if let Some(line) = crate::languagetool::status_line(app) {
         ui.label(egui::RichText::new(line).small());
