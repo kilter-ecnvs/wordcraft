@@ -112,6 +112,11 @@ pub struct Prefs {
     /// View › Switch Modes: show pages dark (white text on black), kept between runs. Only the
     /// pages: the interface follows [`Prefs::theme`] (#312).
     pub dark_page: bool,
+    /// File › Options › Advanced › Numerals: which digits numbers are shown with, kept between
+    /// runs (#8812). The session owns it while running (see [`crate::WordApp::prefs`]). A saved
+    /// value that is not a mode reads as the default.
+    #[serde(deserialize_with = "crate::lenient_numerals")]
+    pub numerals: wordcraft_layout::NumeralMode,
     /// File › Options › Proofing › Check spelling as you type, kept between runs (#1792).
     pub check_spelling: bool,
     /// File › Options › Advanced › Animation: the caret glides to its new place and its blink
@@ -169,6 +174,27 @@ pub struct Prefs {
     /// How far a touchpad swipe the system reports in points (Wayland, macOS) scrolls (#6146).
     #[serde(default, alias = "touchpadScrollSpeed")]
     pub touchpad_scroll_speed: ScrollSpeed,
+    /// File › Options › Agents: whether agents may use the open window, the port they connect on,
+    /// the folders they may open from and save to, and what `wordcraft-cli mcp` does while the app
+    /// is closed ([`crate::agents`]). Saved as the `integrations` section, which `wordcraft-cli mcp`
+    /// reads too. Agents can't change it.
+    pub integrations: Integrations,
+}
+
+/// File › Options › Agents: the framework's agent settings, saved flat in the `integrations` section
+/// (`allowAgentControl`, `controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`), and the person's
+/// own consent (`connectAgents`), as PhotoCraft saves them. `wordcraft-cli mcp` reads the same keys
+/// (`wordcraft_mcp::live`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Integrations {
+    #[serde(flatten)]
+    pub agents: craft::automation::agents::AgentSettings,
+    /// Without the suite's `AI-MCP` flag, agents may use the open window: the agent link serves on
+    /// loopback with a token and publishes where, so plain `wordcraft-cli mcp` finds it. Off by
+    /// default; File › Options › Agents turns it on. With the flag the ArtCraft Launcher's switch
+    /// decides instead.
+    pub connect_agents: bool,
 }
 
 impl Default for Prefs {
@@ -210,6 +236,7 @@ impl Default for Prefs {
             keytips_enabled: true,
             language_tool: wordcraft_languagetool::Settings::default(),
             dark_page: false,
+            numerals: wordcraft_layout::NumeralMode::default(),
             check_spelling: true,
             caret_animation: true,
             keyboard: Shortcuts::default(),
@@ -231,6 +258,7 @@ impl Default for Prefs {
             font_download_notice: true,
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
+            integrations: Integrations::default(),
         }
     }
 }
@@ -466,11 +494,12 @@ pub fn import_legacy_window(bytes: &[u8], store: &mut craft::window::restore::St
 mod tests;
 
 /// Returns the user's home directory from `HOME` or `USERPROFILE`, if set and non-empty.
+/// Windows checks `USERPROFILE` first: there `HOME` is often a mapped network drive or
+/// Git for Windows' home, not the profile folder.
 fn home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-        .map(std::path::PathBuf::from)
+    let var = |key: &str| std::env::var_os(key).filter(|h| !h.is_empty());
+    let (first, second) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
+    var(first).or_else(|| var(second)).map(std::path::PathBuf::from)
 }
 
 fn strip_tilde_prefix(path: &str) -> Option<&str> {

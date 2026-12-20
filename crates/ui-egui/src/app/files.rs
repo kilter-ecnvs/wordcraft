@@ -4,7 +4,9 @@ use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
 use craft::ui::dialog::{DialogId, DialogResult, HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use craft::ui::shell::embed::CloseDecision;
 
-use super::{AutoSaveBlock, PromptSave, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
+use crate::{SaveState, save_state};
+
+use super::{AutoSaveBlock, PromptSave, Session, Value, WordApp, file_dialogs, i18n, json, keeps_everything, panes, printing};
 
 /// The close operation in progress: the unsaved-changes guard, the command it holds back and the
 /// prompt it has open.
@@ -82,6 +84,13 @@ impl WordApp {
                     if let Err(e) = self.show_guard_document(doc) {
                         self.cancel_closing();
                         return Err(e);
+                    }
+                    if let Some(comment) = panes::resolved_comment_draft(self)
+                        && let Err(error) = panes::commit_comment(self, comment)
+                    {
+                        // Save cannot write the draft. Leave the window open so the comment can be reopened.
+                        self.cancel_closing();
+                        return Err(error);
                     }
                     // A new document or an import-only Word file: ask where through Save As. The
                     // guard goes on once that has saved, on a later frame (#94).
@@ -285,6 +294,16 @@ impl WordApp {
         if self.raise_closing().is_some() {
             return CloseDecision::Hold;
         }
+        // Nothing is open, so nothing to ask about (also under a windowless root, whose last document window going is
+        // what asks).
+        if self.session.documents().is_empty() {
+            return CloseDecision::Close;
+        }
+        // A windowless root has no window of its own: its close is a quit (the OS quit, or the last document window
+        // going), never one window's close.
+        if self.ctx.as_ref().is_some_and(craft::ui::runtime::windows::windowless_root) {
+            return if self.close_requested() { CloseDecision::Close } else { CloseDecision::Hold };
+        }
         if self.closes_a_window() {
             // The root window's close button closes that window alone (File › Close in it, which asks
             // about unsaved changes first); the framework leaves the root's window open on `Hold`, and
@@ -394,6 +413,15 @@ impl WordApp {
         message
     }
 
+    /// Runs `f` on open document `id`, whether it is shown or waits behind another.
+    fn on_document(&mut self, id: u64, f: impl FnOnce(&mut Session)) {
+        if id == self.session.document_id() {
+            f(&mut self.session);
+        } else {
+            let _ = self.session.with_document(id, f);
+        }
+    }
+
     /// Read how the saves that finished later ended (#1315). Called every frame.
     /// A save that didn't write the file leaves the document it was for unsaved again (only that
     /// document: one that has replaced it since is left alone). A close operation waiting on the
@@ -405,21 +433,59 @@ impl WordApp {
             let Some(picked) = self.host.files().take_answer(ticket) else { continue };
             let Some(i) = self.saves_in_flight.iter().position(|s| s.ticket == ticket) else { continue };
             let mut save = self.saves_in_flight.swap_remove(i);
+            if save.export_copy {
+                self.settle_browser_export(&save.name, picked);
+                continue;
+            }
             let current = self.session.document_id();
-            // A save that never reached its destination leaves no stamp of it, when the document is as
-            // the save left it (an edit since keeps its own marks and stays unsaved).
+            // What a later save of this document has, when one of it wrote the file or is still
+            // unanswered: a failure of this one leaves that save's marks alone (#8349 review).
+            let covered: Vec<SaveState> = self
+                .saves_in_flight
+                .iter()
+                .filter(|s| s.marked_saved && s.document == save.document)
+                .map(|s| s.rev)
+                .chain(save.written_rev)
+                .collect();
+            // A save that never reached its destination leaves no stamp of it, when the text is as
+            // the save left it (an edit since keeps its own marks and stays unsaved). A password set
+            // since is no edit to the text: the stamps go back, and the document stays unsaved.
             let mut undone = false;
+            let now = save_state(&self.session);
             if !matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_))
                 && save.document == current
-                && save.rev == self.session.rev()
+                && save.rev.0 == now.0
+                && (save.rev == now || !covered.contains(&now))
                 && let Some(undo) = save.undo_stamp.take()
             {
                 undo(&mut self.session);
+                // Text typed in Markdown Source since sets `dirty` without a new revision: it isn't saved.
+                self.session.dirty = save.dirty_before || source_pending(&self.session) || save.rev != now;
                 undone = true;
             }
             // A download the browser accepted is a finished save too: the page holds no file of it.
             if matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
                 log::info!("saved {} through the save picker", save.name);
+                // The text is in a file now: a later save of the same text that fails leaves it saved.
+                if save.marked_saved {
+                    // An earlier save of other text that fails later finds this text written.
+                    for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document) {
+                        if other.rev == save.rev {
+                            other.dirty_before = false;
+                        } else {
+                            other.written_rev = Some(save.rev);
+                        }
+                    }
+                    // An earlier save of the same text that failed put `dirty` back: this one wrote it.
+                    // Only then: a change made since that leaves the revision alone (Markdown Source text) isn't in it.
+                    if save.after_failed {
+                        self.on_document(save.document, |s| {
+                            if save_state(s) == save.rev && !source_pending(s) {
+                                s.dirty = false;
+                            }
+                        });
+                    }
+                }
                 // The page now holds the document as that file (a hosted Save As or first Save, S-L159):
                 // the next Save goes back to it. A download names nothing the app could reopen.
                 if save.marked_saved
@@ -432,14 +498,32 @@ impl WordApp {
                         let _ = self.session.with_document(save.document, |s| s.path = Some(path));
                     }
                 }
-            } else if save.marked_saved && save.document == current {
-                // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
-                if !undone {
-                    self.session.dirty = true;
-                }
             } else if save.marked_saved {
-                // Another document is shown: the one saved is unsaved again where it waits.
-                let _ = self.session.with_document(save.document, |s| s.dirty = true);
+                // Text edited since this save is a later save's to settle, when one of it wrote the
+                // file or is still unanswered: this failure leaves its `dirty` as it is (#8349 review).
+                if save.document == current {
+                    // The undone stamp already put `dirty` back as it was before the save (a clean document stays clean).
+                    if !undone && !covered.contains(&now) {
+                        self.session.dirty = true;
+                    }
+                } else {
+                    // Another document is shown: the one saved is unsaved again where it waits, as it
+                    // was before the save when nothing changed since (a later save that wrote the same
+                    // text cleared `dirty_before`).
+                    let _ = self.session.with_document(save.document, |s| {
+                        if save_state(s) == save.rev {
+                            s.dirty = save.dirty_before || source_pending(s);
+                        } else if !covered.contains(&save_state(s)) {
+                            s.dirty = true;
+                        }
+                    });
+                }
+            }
+            // A failed save of this text marked it unsaved again: a later one that writes it saves it.
+            if save.marked_saved && !matches!(picked, Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)) {
+                for other in self.saves_in_flight.iter_mut().filter(|s| s.document == save.document && s.rev == save.rev) {
+                    other.after_failed = true;
+                }
             }
             if let Picked::Failed(error) = &picked {
                 let msg = i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", &save.name), ("error", error)]);
@@ -447,8 +531,8 @@ impl WordApp {
                 self.status(msg);
             }
             // The guard waits on this save when it asks about no one and its front document is
-            // the one saved.
-            let waits = self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
+            // the one saved. An embedded object's file is no save of the document (#8823).
+            let waits = !save.embedded_file && self.closing.as_ref().is_some_and(|c| c.prompt.is_none() && c.guard.current() == Some(&save.document));
             if !waits {
                 continue;
             }
@@ -462,7 +546,7 @@ impl WordApp {
             let result = match picked {
                 // Only when nothing changed since and no later save of it is still unconfirmed.
                 Picked::Paths(_) | Picked::Saved { .. } | Picked::Downloaded(_)
-                    if !self.session.dirty && self.session.rev() == save.rev && !self.save_unconfirmed() =>
+                    if !self.session.dirty && save_state(&self.session) == save.rev && !self.save_unconfirmed() =>
                 {
                     let step = self.with_guard(|g| g.saved());
                     self.drive_guard(step, None)
@@ -509,7 +593,12 @@ impl WordApp {
             return false;
         }
         if self.quit_requested {
-            return true;
+            // A quit that found nothing unsaved: the close that ends it has committed the focused field's typed text,
+            // which is asked about like any other change (#8790). Once only, so an answered prompt is not asked again.
+            if !(std::mem::take(&mut self.quit_recheck) && self.has_unsaved_documents()) {
+                return true;
+            }
+            self.quit_requested = false;
         }
         // Nothing to save, also with no document open in this window (#1129) and none elsewhere.
         if !self.has_unsaved_documents() {
@@ -541,8 +630,26 @@ impl WordApp {
         if let Some(result) = self.raise_closing() {
             return Ok(result);
         }
+        if self.closes_only_its_window("file.close", params) {
+            // `save: true` still writes the document, which stays open in the other windows.
+            if params.get("save").and_then(Value::as_bool) == Some(true)
+                && let Some(pending) = self.save_for_close()?
+            {
+                return Ok(pending);
+            }
+        }
         if self.closes_only_its_window("file.close", params) && self.close_window_only() {
             return Ok(json!({"closed": true, "window": true}));
+        }
+        if params.get("save").and_then(Value::as_bool) == Some(true) {
+            // A comment still being typed refuses before anything is written.
+            if let Some(e) = crate::control::close_refused(self, "file.close", params) {
+                return Err(e.into());
+            }
+            // Automation's `save: true`: write the document, then close it. Never a prompt (spec rule 8).
+            if let Some(pending) = self.save_for_close()? {
+                return Ok(pending);
+            }
         }
         if let Some(e) = crate::control::close_refused(self, "file.close", params) {
             return Err(e.into());
@@ -578,6 +685,24 @@ impl WordApp {
         Ok(json!({"closed": true}))
     }
 
+    /// `file.close` with `save: true`: save the shown document if it has unsaved work. `Some` is
+    /// the reply when the save finishes later (the browser's picker). A document with no file
+    /// to write has nowhere to save without asking, so that is an error, not a prompt.
+    fn save_for_close(&mut self) -> Result<Option<Value>, String> {
+        if !self.document_unsaved() {
+            return Ok(None);
+        }
+        if self.session.path.is_none() || self.legacy_word_path() {
+            return Err("the document has no file to save to: use file.saveAs first, or pass {\"force\": true} to discard it".into());
+        }
+        match self.save_for_prompt()? {
+            PromptSave::Saved => Ok(None),
+            // lean: only the browser picker saves later and it has no control channel, so the close is not resumed.
+            PromptSave::Later => Ok(Some(json!({"pending": "save"}))),
+            PromptSave::NotSaved => Err("the document was not saved, so it stays open".into()),
+        }
+    }
+
     /// These paths have readers but no writer, so an interactive save needs another format.
     pub(super) fn legacy_word_path(&self) -> bool {
         self.session
@@ -591,7 +716,9 @@ impl WordApp {
     /// The name a browser Save or Export without a name uses. An export is named after the
     /// document (`report.pdf`, not `report.docx.pdf`). A host page that keeps the files
     /// gets Save back under the opened file's own name and format, as
-    /// the desktop app writes it, except an import-only Word 97–2003 file (#2445).
+    /// the desktop app writes it, except an import-only Word 97–2003 file (#2445) and a format
+    /// that doesn't keep everything (.md, .txt, .html): the browser can only export those, so Save
+    /// goes to a new .docx instead of overwriting the opened file with a lossy copy (#8349).
     pub(super) fn web_save_name(&self, id: &str) -> String {
         match id {
             "file.exportPdf" => return format!("{}.pdf", self.title_stem()),
@@ -602,6 +729,7 @@ impl WordApp {
             && self.browser_saves()
             && !self.legacy_word_path()
             && let Some(name) = self.session.path.as_ref().and_then(|p| p.file_name())
+            && keeps_everything(&name.to_string_lossy())
         {
             return name.to_string_lossy().to_string();
         }
@@ -662,7 +790,8 @@ impl WordApp {
     }
 
     /// Why AutoSave can't cover the document, or `None` when it can: it writes only a file the
-    /// user saved to in this session, in a format that keeps everything, and never in the browser
+    /// user saved to in this session or explicitly enabled after opening it from disk. The format
+    /// must keep everything, and AutoSave never writes in the browser
     /// (a page can't write to the user's files; saving there is a download, #176).
     pub fn autosave_block(&self) -> Option<AutoSaveBlock> {
         if self.browser_saves() {
@@ -673,7 +802,8 @@ impl WordApp {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             return Some(AutoSaveBlock::Format { name });
         }
-        if !self.saved_here() {
+        let opened_and_enabled = self.autosave_choice == Some(true) && self.read_from.as_ref() == Some(path);
+        if !self.saved_here() && !opened_and_enabled {
             return Some(AutoSaveBlock::NotSavedHere);
         }
         None
@@ -681,7 +811,7 @@ impl WordApp {
 
     /// Whether AutoSave covers the document: it is on and nothing blocks it ([`Self::autosave_block`]).
     pub fn autosaves(&self) -> bool {
-        self.autosave && self.autosave_block().is_none()
+        self.autosave && self.autosave_choice != Some(false) && self.autosave_block().is_none()
     }
 
     /// What the AutoSave switch can't lift: [`Self::autosave_block`], less a file read from disk
@@ -701,15 +831,10 @@ impl WordApp {
             Some(Value::Bool(on)) => *on,
             Some(_) => return Err("`value` must be true or false".into()),
         };
-        if on && self.autosave_block().is_some() {
-            if let Some(block) = self.autosave_switch_block() {
-                return Err(block.reason());
-            }
-            self.autosave_path = self.session.path.clone();
+        if on && let Some(block) = self.autosave_switch_block() {
+            return Err(block.reason());
         }
-        if !on {
-            self.autosave_path = None;
-        }
+        self.autosave_choice = Some(on);
         self.autosave = on;
         self.session.autosave = on;
         Ok(json!({"value": on}))
@@ -717,12 +842,15 @@ impl WordApp {
 
     /// AutoSave: write a saved document a couple of seconds after the last change. A failure is
     /// shown in the status bar and turns AutoSave off for the file until the user saves it again.
+    /// It never writes over the file once another program has changed it (#7069): that is such a
+    /// failure, and the user decides by saving (or reopening the file).
     pub(crate) fn autosave_tick(&mut self, now: f64) {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
-            if let Err(e) = self.session.run("file.save", &json!({})) {
+            if let Err(e) = self.session.run("file.save", &json!({"ifUnchanged": true})) {
                 log::warn!("AutoSave failed: {e}");
                 self.autosave_path = None;
+                self.autosave_choice = None;
                 self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));
             }
         }
@@ -829,6 +957,12 @@ impl WordApp {
         }
         r
     }
+}
+
+/// Text typed in Markdown Source and not applied yet: it sets `dirty` without a new revision,
+/// so no save has it.
+fn source_pending(s: &Session) -> bool {
+    s.md_source.as_ref().is_some_and(|src| src.is_pending())
 }
 
 /// The most characters a name taken from the text keeps ([`suggested_stem`]).

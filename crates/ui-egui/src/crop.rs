@@ -149,6 +149,7 @@ pub fn toggle(app: &mut WordApp) -> Result<Value, String> {
         return Err(msg);
     };
     app.canvas.crop = Some(pos);
+    app.status(tl!("Cropping: drag the black handles. Done cropping, Enter, Esc or a click outside the picture finishes.").to_string());
     Ok(json!({"crop": true}))
 }
 
@@ -288,6 +289,24 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, layout: &DocLayout, body: &Pa
         }
     }
     if out.apply.is_some() || out.discard {
+        leave(app);
+        return;
+    }
+    // A visible way out (Enter, Esc and a click outside also finish): under the picture, or above it
+    // when the picture reaches the bottom of the view.
+    let shown = Rect::from_two_pos(
+        placed.to_screen(Point::new(f64::from(frame.min.x), f64::from(frame.min.y))),
+        placed.to_screen(Point::new(f64::from(frame.max.x), f64::from(frame.max.y))),
+    );
+    let below = shown.bottom() + 40.0 < body.rect.bottom();
+    let at = if below { pos2(shown.center().x, shown.bottom() + 8.0) } else { pos2(shown.center().x, shown.top() - 36.0) };
+    let at = pos2(at.x.clamp(body.rect.left() + 4.0, (body.rect.right() - 140.0).max(body.rect.left() + 4.0)), at.y.max(body.rect.top() + 4.0));
+    let done = egui::Area::new(egui::Id::new("crop_done"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at)
+        .show(ui.ctx(), |ui| ui.button(tl!("Done cropping")).clicked())
+        .inner;
+    if done {
         leave(app);
     }
 }
@@ -543,6 +562,17 @@ mod tests {
         assert!(active(h.state()).is_some(), "crop mode stays on after a drop");
         h.state_mut().run("edit.undo", json!({})).unwrap();
         assert_eq!(image_at(&h, 0), (200.0, 100.0, [0.0; 4]));
+    }
+
+    /// Crop mode shows a Done cropping button; clicking it leaves crop mode.
+    #[test]
+    fn the_done_cropping_button_leaves_crop_mode() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = crop_window(1);
+        assert!(active(h.state()).is_some());
+        h.get_by_label("Done cropping").click();
+        h.run_steps(3);
+        assert!(active(h.state()).is_none(), "Done cropping leaves crop mode");
     }
 
     /// A click outside the picture leaves crop mode, keeping the crop.
